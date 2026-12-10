@@ -13,13 +13,17 @@ final class AppointmentEconomicEdit
 {
     public const EVENT='ECONOMIA_CITA_EDITADA';
 
-    public static function allowed(User $actor,string $kind):bool
+    public static function allowed(User $actor,string $kind,?string $pricingAction=null):bool
     {
         $actor=$actor->fresh();
-        // The permission alone is not sufficient: economic corrections belong only to ADMINISTRADOR.
-        return $actor && $actor->is_active && $actor->hasRole('ADMINISTRADOR')
-            && $actor->can(C::MVP_ACCESS) && $actor->can(C::VIEW)
-            && $actor->can($kind==='PAYMENT'?C::EDIT_PAYMENT:C::EDIT_PRICING);
+        if(!$actor || !$actor->is_active || !$actor->can(C::MVP_ACCESS) || !$actor->can(C::VIEW))return false;
+        // Payment corrections and contractual base-price overrides remain administrative.
+        if($kind==='PAYMENT')return $actor->hasRole('ADMINISTRADOR') && $actor->can(C::EDIT_PAYMENT);
+        if($kind!=='PRICING' || !$actor->can(C::EDIT_PRICING))return false;
+        if($actor->hasRole('ADMINISTRADOR'))return true;
+        // A null action is used only to advertise the editor's availability.
+        return $actor->hasAnyRole(['COMERCIAL','ADMISION'])
+            && ($pricingAction===null || in_array($pricingAction,['DISCOUNT','SURCHARGE'],true));
     }
 
     private function find(int $id,User $actor):Appointment
@@ -28,9 +32,9 @@ final class AppointmentEconomicEdit
         return Appointment::visibleToAgendaUser($actor->id)->whereKey($id)->firstOr(fn()=>abort(404));
     }
 
-    private function authorize(int $id,User $actor,string $kind):Appointment
+    private function authorize(int $id,User $actor,string $kind,?string $pricingAction=null):Appointment
     {
-        abort_unless(self::allowed($actor,$kind),403);
+        abort_unless(self::allowed($actor,$kind,$pricingAction),403);
         return $this->find($id,$actor);
     }
 
@@ -91,7 +95,7 @@ final class AppointmentEconomicEdit
 
     public function review(int $id,User $actor,array $input):array
     {
-        $d=$this->validate($input);$a=$this->authorize($id,$actor,$d['kind']);$s=$this->snapshot($a);
+        $d=$this->validate($input);$a=$this->authorize($id,$actor,$d['kind'],$d['pricing_action']??null);$s=$this->snapshot($a);
         abort_unless(hash_equals(AppointmentManagement::revision($a),$d['expected_revision']),409,'La cita cambió. Actualiza antes de revisar.');
         $proposal=$this->proposal($a,$actor,$d,$s);$hash=EconomicCorrectionSnapshot::hash($s);$expires=now()->timestamp+600;
         $blocked=$this->blockers($a,$d['kind'],$proposal,$d['payment_id']??null,$s);
@@ -101,7 +105,7 @@ final class AppointmentEconomicEdit
 
     public function save(int $id,User $actor,array $input):array
     {
-        $d=$this->validate($input);$original=$this->authorize($id,$actor,$d['kind']);
+        $d=$this->validate($input);$original=$this->authorize($id,$actor,$d['kind'],$d['pricing_action']??null);
         $protocol=Validator::make($input,['request_key'=>'required|uuid','confirmed'=>'required|accepted',
             'snapshot_hash'=>'required|string|size:64','review_token'=>'required|string|size:64','expires_at'=>'required|integer'])->validate();
         $hash=EconomicCorrectionSnapshot::hash(['DIRECT_ECONOMY_V1',$id,$d,$protocol]);
@@ -115,7 +119,7 @@ final class AppointmentEconomicEdit
                 $event=AppointmentEvent::where('appointment_id',$id)->where('event_type',self::EVENT)->where('metadata->operation_id',$op->id)->firstOr(fn()=>abort(409));
                 return ['event_id'=>$event->id,'operation_id'=>$op->id,'replayed'=>true];
             }
-            $a=$this->lockContext($original,$actor);abort_unless(self::allowed($actor,$d['kind']),403);
+            $a=$this->lockContext($original,$actor);abort_unless(self::allowed($actor,$d['kind'],$d['pricing_action']??null),403);
             $before=$this->snapshot($a);$currentHash=EconomicCorrectionSnapshot::hash($before);
             abort_unless(hash_equals(AppointmentManagement::revision($a),$d['expected_revision']) && hash_equals($protocol['snapshot_hash'],$currentHash),409,'Los datos financieros cambiaron. Revisa de nuevo; no se guardó el cambio.');
             abort_if(now()->timestamp>$protocol['expires_at'],409,'La revisión venció. Vuelve a revisar los cambios.');
@@ -165,7 +169,7 @@ final class AppointmentEconomicEdit
         $events=AppointmentEvent::where('appointment_id',$id)->where('event_type',self::EVENT)->when($before,fn($q)=>$q->where('id','<',$before))
             ->when(!$actor->can(C::VIEW_AUDIT),fn($q)=>$q->whereIn('metadata->kind',array_values(array_filter([$pay?'PAYMENT':null,$price?'PRICING':null]))))
             ->orderByDesc('id')->limit(31)->get();
-        return ['revision'=>AppointmentManagement::revision($a),'can_payment'=>$pay,'can_pricing'=>$price,
+        return ['revision'=>AppointmentManagement::revision($a),'can_payment'=>$pay,'can_pricing'=>$price,'can_contract'=>self::allowed($actor,'PRICING','CONTRACT'),
             'pricing_context'=>app(ExistingAppointmentPricing::class)->context($a),
             'price'=>Money::decimal($s['position']['price_cents']),'paid'=>Money::decimal($s['position']['paid_cents']),
             'balance'=>Money::decimal($s['position']['balance_cents']),'gross_price'=>$a->catalog_price??$a->precio_programado,

@@ -107,11 +107,11 @@ class AppointmentEconomicEditTest extends TestCase
 
     public static function unauthorizedEconomicRoles():array
     {
-        return ['COMERCIAL'=>['COMERCIAL'],'ADMISION'=>['ADMISION'],'RECEPCION'=>['RECEPCION']];
+        return ['RECEPCION'=>['RECEPCION'],'CAJA'=>['CAJA']];
     }
 
     /** @dataProvider unauthorizedEconomicRoles */
-    public function test_non_administrator_cannot_edit_even_with_both_direct_permissions(string $role):void
+    public function test_other_roles_cannot_edit_even_with_both_direct_permissions(string $role):void
     {
         $this->actor->syncRoles([Role::findOrCreate($role,'web')]);
         $this->assertTrue($this->actor->fresh()->can(C::EDIT_PAYMENT));
@@ -121,6 +121,68 @@ class AppointmentEconomicEditTest extends TestCase
         $this->putJson($this->url(),$this->draft())->assertForbidden();
         $this->assertDatabaseCount('payments',1);
         $this->assertSame(0,$this->events()->count());
+    }
+
+    public static function operationalPricingRoles():array
+    {
+        return ['COMERCIAL'=>['COMERCIAL'],'ADMISION'=>['ADMISION']];
+    }
+
+    /** @dataProvider operationalPricingRoles */
+    public function test_operational_roles_can_apply_discount_and_catalog_surcharge_but_not_correct_payments_or_base_price(string $role):void
+    {
+        $this->actor->syncRoles([Role::findOrCreate($role,'web')]);
+        $this->assertTrue($this->actor->fresh()->can(C::EDIT_PRICING));
+        $this->getJson($this->url())->assertOk()->assertJsonPath('can_pricing',true)
+            ->assertJsonPath('can_contract',false)->assertJsonPath('can_payment',false)->assertJsonPath('payments',[]);
+        $payment=Payment::firstOrFail()->getAttributes();
+        $this->postJson($this->url('/review'),$this->draft())->assertForbidden();
+        $this->putJson($this->url(),$this->draft())->assertForbidden();
+        $contract=$this->pricing(['pricing_action'=>'CONTRACT','base_price'=>'150','discount'=>[]]);
+        $this->postJson($this->url('/review'),$contract)->assertForbidden();
+        $this->putJson($this->url(),$contract)->assertForbidden();
+        $this->submit($this->pricing())->assertOk();
+        $this->assertEquals(100,$this->a->fresh()->precio_programado);
+        $this->assertEquals(40,$this->a->fresh()->saldo_pendiente);
+        $rate=AdditionalRate::create(['nombre'=>'RECARGO FICTICIO ROL','tipo_tarifa'=>'MONTO_FIJO','tarifa'=>20,'estado'=>'ACTIVO']);
+        $this->submit($this->pricing(['pricing_action'=>'SURCHARGE','additional_rate_id'=>$rate->id]))->assertOk();
+        $this->assertEquals(120,$this->a->fresh()->precio_programado);
+        $this->assertEquals(60,$this->a->fresh()->saldo_pendiente);
+        $this->assertEquals(120,Voucher::firstOrFail()->total);
+        $this->assertEquals(120,VoucherItem::firstOrFail()->total);
+        $this->assertEquals(60,CashierShift::firstOrFail()->calcularMontoSistema());
+        $this->assertSame($payment,Payment::firstOrFail()->getAttributes());
+        $this->assertDatabaseCount('payments',1);
+        $this->assertSame(2,$this->events()->count());
+        foreach($this->events()->get() as $event)$this->assertEquals($this->actor->id,$event->actor_user_id);
+    }
+
+    /** @dataProvider operationalPricingRoles */
+    public function test_operational_pricing_grant_is_required_and_revocation_blocks_signed_save(string $role):void
+    {
+        $roleModel=Role::findOrCreate($role,'web');
+        $this->actor->syncRoles([$roleModel]);
+        $this->actor->revokePermissionTo(C::EDIT_PRICING);
+        $roleModel->givePermissionTo(C::EDIT_PRICING);
+        $payload=$this->reviewed($this->pricing());
+        $roleModel->revokePermissionTo(C::EDIT_PRICING);
+        $this->postJson($this->url('/review'),$this->pricing())->assertForbidden();
+        $this->putJson($this->url(),$payload)->assertForbidden();
+        $this->assertEquals(120,$this->a->fresh()->precio_programado);
+        $this->assertEquals(60,Payment::sum('monto'));
+        $this->assertSame(0,$this->events()->count());
+    }
+
+    public function test_pricing_role_grant_migration_is_idempotent_and_grants_no_payment_permission():void
+    {
+        $roles=collect(['COMERCIAL','ADMISION','RECEPCION'])->mapWithKeys(fn($name)=>[$name=>Role::findOrCreate($name,'web')]);
+        $before=$roles->map(fn($role)=>$role->permissions()->where('name','!=',C::EDIT_PRICING)->orderBy('id')->pluck('name')->all())->all();
+        $receptionPricing=$roles['RECEPCION']->hasPermissionTo(C::EDIT_PRICING);
+        $migration=require base_path('database/migrations/2026_12_10_093500_grant_operational_appointment_pricing.php');
+        $migration->up();$migration->up();
+        foreach(['COMERCIAL','ADMISION'] as $name)$this->assertTrue($roles[$name]->fresh()->hasPermissionTo(C::EDIT_PRICING));
+        $this->assertSame($receptionPricing,$roles['RECEPCION']->fresh()->hasPermissionTo(C::EDIT_PRICING));
+        $this->assertSame($before,$roles->map(fn($role)=>$role->fresh()->permissions()->where('name','!=',C::EDIT_PRICING)->orderBy('id')->pluck('name')->all())->all());
     }
 
     public function test_idempotent_double_send_payload_collision_and_concurrent_review():void
@@ -176,7 +238,7 @@ class AppointmentEconomicEditTest extends TestCase
         app(\App\Services\Scheduling\ReservationPaymentService::class)->submit($this->a->id,$this->actor,['request_key'=>(string)Str::uuid(),'payment'=>['amount'=>'40','method'=>'EFECTIVO']]);
         $this->assertEquals(100,Payment::sum('monto'));$this->assertEquals(0,$this->a->fresh()->saldo_pendiente);$this->assertEquals('PAGADO',$this->a->fresh()->estado_pagado);
     }
-    public function test_permissions_migration_is_idempotent_but_commercial_grants_do_not_bypass_admin_only_editor():void
+    public function test_permissions_migration_is_idempotent_and_commercial_grants_do_not_allow_payment_corrections():void
     {
         $migration=require base_path('database/migrations/2026_10_21_200000_define_direct_appointment_economic_permissions.php');
         $roles=DB::table('role_has_permissions')->get()->toJson();$migration->up();$migration->up();$migration->down();
@@ -189,7 +251,7 @@ class AppointmentEconomicEditTest extends TestCase
         // Assign the configured COMERCIAL role before testing its effective grants.
         $this->actor->syncRoles([Role::findByName('COMERCIAL','web')]);
         $this->assertTrue($this->actor->fresh()->can(C::EDIT_PAYMENT));$this->assertTrue($this->actor->fresh()->can(C::EDIT_PRICING));
-        // Even with inherited permission grants, this role must never edit the economics.
+        // An inherited payment correction permission still cannot bypass the administrative role requirement.
         $this->actingAs($this->actor);
         $this->postJson($this->url('/review'),$this->draft())->assertForbidden();
         $this->assertFalse(Schema::hasTable('appointment_economic_corrections'));
