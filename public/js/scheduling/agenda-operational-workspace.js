@@ -506,7 +506,7 @@
                 if (version!==detailsVersion || String(config.context()?.appointment_id) !== String(id)) { return; }
                 economy(p);
                 const editEconomy=byId('edit-economy');if(editEconomy){editEconomy.hidden=!p.management?.can_adjust_pricing;editEconomy.disabled=false;}
-                if(byId('economic-guidance'))byId('economic-guidance').textContent=p.management?.can_adjust_pricing?'Cita existente: utiliza Modificar economía de la cita para revisar tarifa, descuento o recargo, indicar el motivo y confirmar el cambio auditado.':'Cita existente: corregir tarifa, descuento o recargo requiere ADMINISTRADOR con autorización económica. Los pagos se registran por separado.';
+                if(byId('economic-guidance'))byId('economic-guidance').textContent=p.management?.can_adjust_pricing?'Cita existente: utiliza Modificar economía de la cita para aplicar descuentos o recargos, indicar el motivo y confirmar el cambio auditado. La corrección de tarifa base requiere autorización administrativa.':'Cita existente: aplicar descuentos o recargos requiere autorización económica. Corregir la tarifa base requiere ADMINISTRADOR autorizado. Los pagos se registran por separado.';
                 if(doubleInput)doubleInput.checked=Number(p.duration_slots)===2; if(referredInput)referredInput.checked=Boolean(p.referral_origin);if(referralOrigin)referralOrigin.value=p.referral_origin||''; if(byId('indication-record-panel')) byId('indication-record-panel').hidden=!p.can_record_indication;
                 if (catalogPrice) catalogPrice.value=p.catalog_price || p.precio;
                 if (discountType) discountType.value=p.discount_type || ''; if (discountValue) discountValue.value=p.discount_value || '0';
